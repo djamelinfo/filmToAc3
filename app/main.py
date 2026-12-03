@@ -1,13 +1,15 @@
+import logging
 import os
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from hashlib import sha256
 from pathlib import Path
 from threading import Lock
 from time import monotonic
+from uuid import uuid4
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
@@ -17,16 +19,48 @@ from .converter import DEFAULT_SCAN_WORKERS, AudioTrack, MediaFile, MediaLibrary
 from .films import ConvertedFilm, FilmAction, MoveProgress, manage_film, staged_without_originals
 
 
+logger = logging.getLogger(__name__)
+
+
 class Selection(BaseModel):
     source: str
     track_index: int = Field(ge=0)
     make_default: bool = False
 
 
-class FilmRequest(BaseModel):
-    action: FilmAction
+class FilmSelection(BaseModel):
     output: str
     source: str | None
+
+
+class FilmRequest(FilmSelection):
+    action: FilmAction
+
+
+class FilmBatchRequest(BaseModel):
+    action: FilmAction
+    films: list[FilmSelection] = Field(min_length=1)
+
+
+@dataclass
+class FilmFailure:
+    output: str
+    source: str | None
+    error: str
+
+
+@dataclass
+class FilmBatch:
+    id: str
+    action: FilmAction
+    total: int
+    processed: int = 0
+    current: str | None = None
+    failures: list[FilmFailure] = field(default_factory=list)
+
+    @property
+    def running(self) -> bool:
+        return self.processed < self.total
 
 
 @dataclass
@@ -49,6 +83,7 @@ class AppState:
         self.scanned = False
         self.jobs: list[Job] = []
         self.move_progress: MoveProgress | None = None
+        self.film_batch: FilmBatch | None = None
         self.active_outputs: set[Path] = set()
         self.recent_outputs: dict[str, float] = {}
         self.lock = Lock()
@@ -136,18 +171,50 @@ class AppState:
                 stats["completed"] += 1
         return stats, conversion_files, pending_sources
 
+    def _converted_film(self, media: MediaFile) -> ConvertedFilm | None:
+        staged = media.output_exists or (media.source in self.recent_outputs and not media.output_in_library)
+        if not media.error and (staged or media.output_in_library):
+            return ConvertedFilm(media.output, media.source, staged, media.output_in_library)
+        return None
+
     def converted_films(self) -> list[ConvertedFilm]:
         if not self.manage_originals:
             return []
-        films = []
-        for source, media in self.media.items():
-            staged = media.output_exists or (source in self.recent_outputs and not media.output_in_library)
-            if not media.error and (staged or media.output_in_library):
-                films.append(ConvertedFilm(media.output, source, staged, media.output_in_library))
+        films = [film for media in self.media.values() if (film := self._converted_film(media)) is not None]
         films.extend(ConvertedFilm(output, None, True, False) for output in sorted(self.staged_only))
         return films
 
-    def manage(self, change: FilmRequest) -> None:
+    def start_film_batch(self, request: FilmBatchRequest, tasks: BackgroundTasks) -> FilmBatch:
+        if not self.manage_originals:
+            raise HTTPException(403, "The media library is read-only.")
+        films = {(film.output, film.source): film for film in request.films}
+        with self.lock:
+            if self.film_batch and self.film_batch.running:
+                raise HTTPException(409, "A bulk film action is already in progress.")
+            batch = FilmBatch(uuid4().hex, request.action, len(films))
+            self.film_batch = batch
+        tasks.add_task(self._run_film_batch, batch, list(films.values()))
+        return batch
+
+    def _run_film_batch(self, batch: FilmBatch, films: list[FilmSelection]) -> None:
+        for film in films:
+            change = FilmRequest(action=batch.action, output=film.output, source=film.source)
+            error = None
+            try:
+                self.manage(change, batch=batch)
+            except HTTPException as exc:
+                error = exc.detail
+            except Exception:
+                logger.exception("Film action %s failed for %s", batch.action, film.output)
+                error = "An unexpected error occurred. See the server logs."
+            with self.lock:
+                if error is not None:
+                    batch.failures.append(FilmFailure(film.output, film.source, error))
+                batch.processed += 1
+                batch.current = None
+                self.move_progress = None
+
+    def manage(self, change: FilmRequest, *, batch: FilmBatch | None = None) -> None:
         if not self.manage_originals:
             raise HTTPException(403, "The media library is read-only.")
         output = Path(change.output)
@@ -159,16 +226,28 @@ class AppState:
 
         with self.scan_lock:
             with self.lock:
-                film = next((item for item in self.converted_films()
-                             if item.output == change.output and item.source == change.source), None)
+                if batch is None and self.film_batch and self.film_batch.running:
+                    raise HTTPException(409, "A bulk film action is already in progress.")
+                if batch is not None:
+                    batch.current = change.output if moving else change.source or change.output
+                film = None
+                if change.source is None:
+                    if change.output in self.staged_only:
+                        film = ConvertedFilm(change.output, None, True, False)
+                else:
+                    media = self.media.get(change.source)
+                    if media is not None and media.output == change.output:
+                        film = self._converted_film(media)
                 if film is None:
                     raise HTTPException(404, "Scan media to locate this converted film.")
                 if output in self.active_outputs:
                     raise HTTPException(409, "This film is already busy.")
-                if change.action == "move" and not film.in_output:
+                if moving and not film.in_output:
                     raise HTTPException(409, "The converted file is already in the library.")
                 if change.action == "delete_original" and film.source is None:
                     raise HTTPException(409, "The original has already been removed.")
+                if batch is None:
+                    self.film_batch = None
                 self.active_outputs.add(output)
                 self.move_progress = MoveProgress(change.output, "checking") if moving else None
             try:
@@ -285,6 +364,12 @@ def film_action(request: Request, change: FilmRequest):
     return {"action": change.action, "output": change.output, "source": change.source}
 
 
+@app.post("/films/batch", status_code=202)
+def film_batch(request: Request, change: FilmBatchRequest, tasks: BackgroundTasks):
+    state: AppState = request.app.state.ac3fixer
+    return asdict(state.start_film_batch(change, tasks))
+
+
 @app.get("/jobs")
 def jobs(request: Request):
     state: AppState = request.app.state.ac3fixer
@@ -303,4 +388,5 @@ def dashboard(request: Request):
             "pending_sources": pending_sources,
             "converted_films": [asdict(film) for film in state.converted_films()],
             "move_progress": asdict(state.move_progress) if state.move_progress is not None else None,
+            "film_batch": asdict(state.film_batch) if state.film_batch is not None else None,
         }

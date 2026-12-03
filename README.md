@@ -75,23 +75,31 @@ in memory for the lifetime of the process.
 
 ## Move a converted film or delete its original
 
-To enable these two buttons, set `MEDIA_READ_ONLY=false` in your Compose
+To enable file actions, set `MEDIA_READ_ONLY=false` in your Compose
 `.env` and run `docker compose up -d`. This setting gives the container write
 access to the source mount and enables the actions in the app. If you maintain
 your own Compose file, pass `MEDIA_READ_ONLY: "false"` in the service environment
 and make the `/data` bind mount writable. Anyone who can access that UI can use
 the enabled file actions. Scanning only reads files in either mode.
 
-Click **Scan media**, then open **Manage converted films**. Each action applies
-to one film. The table uses `/data/Films/Movie.mkv` as an example.
+Click **Scan media**, then open **Manage converted films**. Use the buttons in
+each row for one film, or select several rows with their checkboxes. The checkbox
+in the table header selects every row. **Move selected outputs** counts selected
+files still in the output folder. **Delete selected originals** counts selected
+files with an original and asks for one confirmation.
+
+Bulk actions run one film at a time in the background. The dashboard shows
+progress and lists failures when the batch finishes. AC3Fixer continues with the
+next film after a failure. The table below uses `/data/Films/Movie.mkv` as an example.
 
 | Action | Result |
 | --- | --- |
 | **Move output to library** | Moves `/output/Films/Movie.ac3.mkv` to `/data/Films/Movie.ac3.mkv`. The original stays beside it. |
 | **Delete original** | Asks you to confirm `Films/Movie.mkv`. After verification, removes that original and keeps the converted film in its current folder. |
 
-The move progress bar appears beside the film. On separate mounts, the first
-half tracks bytes copied and the second half tracks bytes verified. The bar
+The move progress bar appears beside a single film or above the table during a
+bulk move. On separate mounts, the first half tracks bytes copied and the
+second half tracks bytes verified. The bar
 shows activity during the initial film check and reaches 100% after the staged
 file is removed. Refreshing the page shows the current move. A same-filesystem
 move can finish immediately using a hard link.

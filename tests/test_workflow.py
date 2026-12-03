@@ -148,6 +148,16 @@ class ServerTestCase(unittest.TestCase):
 
 
 class WorkflowTest(ServerTestCase):
+    def test_bulk_actions_require_writable_library(self):
+        page = self.request("/")
+        self.assertNotIn('id="film-bulk-actions"', page)
+        with self.assertRaises(HTTPError) as error:
+            self.request("/films/batch", body={
+                "action": "delete_original",
+                "films": [{"source": "Example.mkv", "output": "Example.ac3.mkv"}],
+            })
+        self.assertEqual(error.exception.code, 403)
+
     def test_page_references_the_current_static_assets(self):
         with urlopen(self.base_url + "/", timeout=10) as response:
             page = response.read().decode("utf-8")
@@ -424,6 +434,80 @@ class FilmManagementTest(ServerTestCase):
         job, = self.wait_for_jobs(1)
         self.assertEqual(job["status"], "completed", job["message"])
         return source, self.output / self.output_name, self.source / self.output_name
+
+    def wait_for_batch(self, batch_id):
+        until = time.monotonic() + 20
+        while time.monotonic() < until:
+            batch = json.loads(self.request("/dashboard"))["film_batch"]
+            if batch and batch["id"] == batch_id and batch["processed"] == batch["total"]:
+                return batch
+            time.sleep(0.05)
+        self.fail(f"Film batch did not finish: {batch}")
+
+    def test_bulk_actions_report_failures_and_continue(self):
+        originals = [self.source / self.relative, self.source / "Conflict.mkv", self.source / "Last.mkv"]
+        make_fixture(originals[0], self.work_dir)
+        for path in originals[1:]:
+            path.write_bytes(originals[0].read_bytes())
+        sources = [path.relative_to(self.source).as_posix() for path in originals]
+        outputs = [Path(source).with_suffix(".ac3.mkv").as_posix() for source in sources]
+        selected = [{"source": source, "output": output} for source, output in zip(sources, outputs)]
+        page = self.request("/scan", body=b"")
+        self.assertIn('id="film-select-all"', page)
+        self.request("/convert", body=[{"source": source, "track_index": 1} for source in sources])
+        self.assertEqual([job["status"] for job in self.wait_for_jobs(3)], ["completed"] * 3)
+        destinations = [self.source / output for output in outputs]
+        staged = [self.output / output for output in outputs]
+        converted = [path.read_bytes() for path in staged]
+        destinations[1].write_bytes(b"existing destination")
+
+        checking, resume = Event(), Event()
+
+        def pause_first_move(library, film, action, *, report_progress):
+            if film.source == sources[0]:
+                checking.set()
+                if not resume.wait(timeout=10):
+                    raise RuntimeError("Bulk move did not resume in time.")
+            films.manage_film(library, film, action, report_progress=report_progress)
+
+        move = {"action": "move", "films": [*selected, selected[0]]}
+        with patch("app.main.manage_film", pause_first_move):
+            try:
+                accepted = json.loads(self.request("/films/batch", body=move))
+                self.assertEqual((accepted["processed"], accepted["total"]), (0, 3))
+                self.assertTrue(checking.wait(timeout=5))
+                dashboard = json.loads(self.request("/dashboard"))
+                self.assertEqual(dashboard["film_batch"]["current"], outputs[0])
+                self.assertEqual(dashboard["move_progress"]["phase"], "checking")
+                with self.assertRaises(HTTPError) as error:
+                    self.request("/films/batch", body=move)
+                self.assertEqual(error.exception.code, 409)
+            finally:
+                resume.set()
+            moved = self.wait_for_batch(accepted["id"])
+
+        failure, = moved["failures"]
+        self.assertEqual(failure["output"], outputs[1])
+        self.assertIn("already exists", failure["error"])
+        self.assertTrue(all(path.is_file() for path in originals))
+        self.assertEqual(destinations[1].read_bytes(), b"existing destination")
+        self.assertEqual(staged[1].read_bytes(), converted[1])
+        for index in (0, 2):
+            self.assertFalse(staged[index].exists())
+            self.assertEqual(destinations[index].read_bytes(), converted[index])
+
+        changed = originals[1].stat()
+        os.utime(originals[1], ns=(changed.st_atime_ns, changed.st_mtime_ns + 2_000_000_000))
+        accepted = json.loads(self.request("/films/batch", body={"action": "delete_original", "films": selected}))
+        deleted = self.wait_for_batch(accepted["id"])
+        failure, = deleted["failures"]
+        self.assertEqual(failure["source"], sources[1])
+        self.assertIn("changed since conversion", failure["error"])
+        self.assertTrue(originals[1].is_file())
+        self.assertEqual(staged[1].read_bytes(), converted[1])
+        for index in (0, 2):
+            self.assertFalse(originals[index].exists())
+            self.assertEqual(destinations[index].read_bytes(), converted[index])
 
     def test_move_then_delete_and_ignore_even_after_rename(self):
         original, staged, sibling = self.convert_fixture()

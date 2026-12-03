@@ -175,18 +175,15 @@
             <h2 id="films-heading">Manage converted films</h2>
             {% if manage_originals %}
                 <p id="films-empty" class="muted">Scan media or finish a conversion to see available files.</p>
-                <div class="table-wrap">
-                    <table id="films-table" data-url="{{ url_for('film_action') }}" hidden>
-                        <thead>
-                            <tr>
-                                <th scope="col">Original MKV</th>
-                                <th scope="col">Converted file</th>
-                                <th scope="col">Actions</th>
-                            </tr>
-                        </thead>
-                        <tbody></tbody>
-                    </table>
+                <div id="film-bulk-actions" data-url="{{ url_for('film_batch') }}" hidden>
+                    <div class="row" role="group" aria-label="Bulk film actions">
+                        <span id="film-selection-count" class="muted">0 selected</span>
+                        <button id="bulk-move" type="button" disabled>Move selected outputs</button>
+                        <button id="bulk-delete" class="delete-original" type="button" disabled>Delete selected originals</button>
+                    </div>
                 </div>
+                <p id="film-batch-message" role="status"></p>
+                <ul id="film-batch-errors" class="errors" aria-label="Files that failed" hidden></ul>
                 <div id="film-status-home">
                     <div id="film-status">
                         <p id="film-message" role="status"></p>
@@ -198,6 +195,19 @@
                             <small id="move-bytes"></small>
                         </div>
                     </div>
+                </div>
+                <div class="table-wrap">
+                    <table id="films-table" data-url="{{ url_for('film_action') }}" hidden>
+                        <thead>
+                            <tr>
+                                <th scope="col"><input id="film-select-all" type="checkbox" aria-label="Select all converted films"></th>
+                                <th scope="col">Original MKV</th>
+                                <th scope="col">Converted file</th>
+                                <th scope="col">Actions</th>
+                            </tr>
+                        </thead>
+                        <tbody></tbody>
+                    </table>
                 </div>
             {% else %}
                 <p class="muted">The library is read-only. To enable moving outputs and deleting originals,
