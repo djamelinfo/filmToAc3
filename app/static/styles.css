@@ -196,11 +196,21 @@ small, .error { white-space: pre-line; }
 
 .job-progress progress { width: 100%; accent-color: var(--accent); }
 .film-actions { display: flex; flex-wrap: wrap; gap: .5rem; }
+.film-actions button { overflow-wrap: normal; }
+#film-bulk-actions { margin-top: .75rem; }
+#film-batch-errors li { overflow-wrap: anywhere; }
+#films-table thead th { overflow-wrap: normal; }
+#films-table th:first-child, #films-table td:first-child { width: 1rem; padding-inline: .5rem; }
 #film-message { margin: .5rem 0 0; }
 #move-progress { max-width: 22rem; }
 .delete-original { background: var(--surface); color: var(--danger); border-color: var(--danger-border); }
 .delete-original:hover:enabled { background: var(--danger-hover); }
-#jobs-message:empty, #queue-message:empty, #film-message:empty { display: none; }
+#jobs-message:empty, #queue-message:empty, #film-message:empty, #film-batch-message:empty { display: none; }
 
 select { background: var(--surface); color: var(--text); border: 1px solid var(--border); border-radius: .3rem; }
 input[type="checkbox"] { accent-color: var(--accent); }
+
+@media (max-width: 40rem) {
+    #films-table th, #films-table td { padding-inline: .4rem; }
+    .film-actions button { padding-inline: .5rem; }
+}
